@@ -127,6 +127,8 @@ def _default_db():
         "msgWindowStart": {},
         "msgWindowCount": {},
         "monthlyScores": {},
+        "lastChatAt": {},
+        "hintSteps": {},
         "lastMonthAnnounced": None,
         "adminAlerts": {},
         "backup": None,
@@ -220,6 +222,20 @@ def ensure_user(uid, name):
 # ---- 스팸 방지 (롤링 윈도우) ----
 def spam_blocked(uid):
     now = time.time()
+    user = db.get("users", {}).get(uid)
+    if user is not None:
+        # 가입 사용자는 사용자 스키마의 윈도우 필드를 사용
+        start = user.get("msgWindowStart")
+        count = user.get("msgWindowCount", 0)
+        if start is None or now - start > SPAM_WINDOW_SEC:
+            user["msgWindowStart"] = now
+            user["msgWindowCount"] = 1
+            return False
+        if count + 1 > SPAM_MAX_MSG:
+            user["msgWindowCount"] = count + 1
+            return True
+        user["msgWindowCount"] = count + 1
+        return False
     start = db.setdefault("msgWindowStart", {}).get(uid)
     count = db.setdefault("msgWindowCount", {}).get(uid, 0)
     if start is None or now - start > SPAM_WINDOW_SEC:
@@ -322,6 +338,11 @@ def add_monthly_score(uid, amount):
 def record_activity(uid):
     if uid not in db.get("users", {}):
         return
+    now = time.time()
+    last = db.setdefault("lastChatAt", {}).get(uid)
+    if last is not None and now - last < 1.0:
+        return
+    db["lastChatAt"][uid] = now
     db["users"][uid]["exp"] = db["users"][uid].get("exp", 0) + 2
     db["users"][uid]["level"] = level_of(db["users"][uid]["exp"])
     add_monthly_score(uid, 2)
@@ -387,11 +408,10 @@ def handle_signup(chat, uid):
         chat.reply("이미 가입되어 있어요.")
         return
     ensure_user(uid, name)
-    chat.reply("가입 완료! 환영합니다 " + (name or ""))
-    # 신규 사용자 가이드
+    # 정확히 3줄로 응답
     chat.reply(
-        "[ 신규 가이드 ]\n"
-        "!정보 / !레벨 / !퀴즈 / !일일퀴즈 / !출석\n"
+        "가입 완료! 환영합니다 " + (name or "") + "\n"
+        "[ 안내 ] !정보 / !레벨 / !퀴즈 / !일일퀴즈 / !출석\n"
         "메시지를 보내면 EXP +2, 레벨이 오릅니다."
     )
 
@@ -422,11 +442,26 @@ def handle_level(chat, uid):
 
 
 # ---- 퀴즈 ----
+def build_hint(answer, step):
+    a = str(answer)
+    if step <= 1:
+        return "힌트1: 글자 수 " + str(len(a))
+    if step == 2:
+        return "힌트2: 첫 글자 '" + (a[:1] or "?") + "'"
+    return "힌트3: " + a[:max(1, len(a) // 2)] + "..."
+
+
+def next_hint(key, answer):
+    steps = db.setdefault("hintSteps", {})
+    step = steps.get(key, 0) + 1
+    steps[key] = step
+    return build_hint(answer, step)
+
+
 def handle_quiz(chat, uid):
     q, a = random.choice(QUIZ_QUESTIONS)
     chat.reply("[ 퀴즈 ] " + q + "\n답을 채팅으로 보내 주세요.")
-    # 힌트 단계: 길이
-    chat.reply("힌트1: 글자 수 " + str(len(a)))
+    chat.reply(build_hint(a, 1))
 
 
 def _start_quiz(chat, bank, label, qtype=None):
@@ -466,17 +501,18 @@ def handle_daily_quiz_answer(chat, text, dq, uid):
         dq.setdefault("answered", []).append(uid)
         db.setdefault("dailyQuizScores", {}).setdefault(uid, 0)
         db["dailyQuizScores"][uid] += 10
-        if uid in db.get("users", {}):
-            db["users"][uid]["exp"] = db["users"][uid].get("exp", 0) + 10
-            db["users"][uid]["level"] = level_of(db["users"][uid]["exp"])
-            add_monthly_score(uid, 10)
+        # EXP 경로는 채팅과 시공표뿐이므로 여기서 EXP를 주지 않는다
+        db.setdefault("hintSteps", {}).pop("daily:%s:%s" % (safe_room_id(chat), uid), None)
         chat.reply("정답! +10점")
         return True
-    # 오답 노트 저장 + 힌트
+    # 오답 노트 저장 + 단계별 힌트
     db.setdefault("quizWrong", {}).setdefault(uid, [])
     db["quizWrong"][uid].append({"q": dq["q"], "a": dq["a"]})
     a = str(dq.get("a", ""))
-    chat.reply("오답. 정답은 " + a + "\n힌트: 첫 글자 '" + (a[:1] or "?") + "'")
+    chat.reply(
+        "오답! 다시 도전해 보세요.\n"
+        + next_hint("daily:%s:%s" % (safe_room_id(chat), uid), a)
+    )
     return True
 
 
@@ -517,9 +553,12 @@ def handle_wrong_quiz_answer(chat, text, wq, room, uid=None):
         chat.reply("정답!")
         if room in db.get("wrongQuizRooms", {}):
             del db["wrongQuizRooms"][room]
+        db.setdefault("hintSteps", {}).pop("wrong:%s:%s" % (room, uid or ""), None)
         return True
     a = str(wq.get("a", ""))
-    chat.reply("오답. 정답은 " + a + "\n힌트: 글자 수 " + str(len(a)))
+    chat.reply(
+        "오답.\n" + next_hint("wrong:%s:%s" % (room, uid or ""), a)
+    )
     return True
 
 

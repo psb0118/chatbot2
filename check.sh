@@ -30,7 +30,8 @@ required_keys = [
     "joinLog", "memberQuizScores", "chosungQuizScores", "unmatchedJoinLeave",
     "roomExp", "birthdayAnnouncedDate", "wrongQuizRooms", "timetableReminded",
     "backup", "messageCount", "dailyQuizRooms", "dailyQuizScores",
-    "monthlyScores", "lastMonthAnnounced", "adminAlerts", "banned",
+    "monthlyScores", "lastChatAt", "hintSteps", "lastMonthAnnounced",
+    "adminAlerts", "banned",
 ]
 default_db = main._default_db()
 missing = [k for k in required_keys if k not in default_db]

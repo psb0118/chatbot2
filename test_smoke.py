@@ -105,7 +105,8 @@ class SmokeTests(unittest.TestCase):
         res = main.handle_daily_quiz_answer(chat, "2018-01-24", dq, "874728")
         self.assertTrue(res)
         self.assertIn("874728", dq["answered"])
-        self.assertEqual(main.db["users"]["874728"]["exp"], 10)
+        self.assertEqual(main.db["dailyQuizScores"]["874728"], 10)
+        self.assertEqual(main.db["users"]["874728"]["exp"], 0)
 
     def test_daily_quiz_wrong(self):
         chat = FakeChat(uid="874728", text="wrong")
@@ -215,8 +216,49 @@ class SmokeTests(unittest.TestCase):
     def test_schema_keys(self):
         db = main._default_db()
         for key in ("memberQuizScores", "chosungQuizScores", "unmatchedJoinLeave",
-                    "roomExp", "monthlyScores", "lastMonthAnnounced", "adminAlerts"):
+                    "roomExp", "monthlyScores", "lastChatAt", "hintSteps",
+                    "lastMonthAnnounced", "adminAlerts"):
             self.assertIn(key, db)
+
+    def test_signup_three_lines(self):
+        chat = FakeChat(uid="77", name="neo")
+        main.handle_signup(chat, "77")
+        self.assertEqual(len(chat.replies), 1)
+        self.assertEqual(chat.replies[0].count("\n") + 1, 3)
+
+    def test_chat_cooldown(self):
+        main.db["users"] = {
+            "1": {"name": "t", "exp": 0, "level": 1, "badges": [],
+                  "quizWrong": [], "streakDays": 0, "lastStreakDate": None}
+        }
+        main.record_activity("1")
+        main.record_activity("1")
+        self.assertEqual(main.db["users"]["1"]["exp"], 2)
+        main.db["lastChatAt"]["1"] = main.time.time() - 2
+        main.record_activity("1")
+        self.assertEqual(main.db["users"]["1"]["exp"], 4)
+
+    def test_step_hints(self):
+        chat = FakeChat(uid="1", room="r1")
+        wq = {"q": "q", "a": "fromis9", "type": "song"}
+        main.handle_wrong_quiz_answer(chat, "x", wq, "r1", "1")
+        main.handle_wrong_quiz_answer(chat, "x", wq, "r1", "1")
+        main.handle_wrong_quiz_answer(chat, "x", wq, "r1", "1")
+        self.assertIn("힌트1", chat.replies[0])
+        self.assertIn("힌트2", chat.replies[1])
+        self.assertIn("힌트3", chat.replies[2])
+
+    def test_spam_uses_user_window(self):
+        main.db["users"] = {
+            "1": {"name": "t", "exp": 0, "level": 1, "badges": [],
+                  "quizWrong": [], "streakDays": 0, "lastStreakDate": None,
+                  "msgWindowStart": None, "msgWindowCount": 0}
+        }
+        for _ in range(main.SPAM_MAX_MSG):
+            self.assertFalse(main.spam_blocked("1"))
+        self.assertTrue(main.spam_blocked("1"))
+        self.assertEqual(main.db["users"]["1"]["msgWindowCount"], main.SPAM_MAX_MSG + 1)
+        self.assertNotIn("1", main.db["msgWindowStart"])
 
 
 if __name__ == "__main__":
