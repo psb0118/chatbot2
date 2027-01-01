@@ -349,6 +349,17 @@ class SmokeTests(unittest.TestCase):
         self.assertEqual(len(main.get_wrong_notes("1")), 2)
         self.assertNotIn("1", main.db.get("quizWrong", {}))
 
+    def test_commands_not_spam_blocked(self):
+        main.db["users"] = {"1": {"name": "t", "exp": 0, "level": 1, "badges": [],
+                                   "quizWrong": [], "streakDays": 0, "lastStreakDate": None}}
+        info_replies = 0
+        for _ in range(main.SPAM_MAX_MSG + 3):
+            c = FakeChat(uid="1", name="t", room="r1", text="!정보")
+            main.on_message(c)
+            info_replies += sum(1 for r in c.replies if "내 정보" in r)
+        self.assertEqual(info_replies, main.SPAM_MAX_MSG + 3)
+        self.assertIsNone(main.db["users"]["1"].get("msgWindowCount"))
+
     def test_signup_three_lines(self):
         chat = FakeChat(uid="77", name="neo")
         main.handle_signup(chat, "77")

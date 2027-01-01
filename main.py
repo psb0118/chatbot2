@@ -19,7 +19,7 @@ try:
 except ImportError:
     raise SystemExit("irispy-client가 필요합니다: pip install irispy-client")
 
-IRIS_URL = sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1:3000"
+IRIS_URL = (sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1:3000").replace("localhost", "127.0.0.1")
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "data.json")
 
@@ -281,7 +281,10 @@ def save_db(db):
 db = load_db()
 db_lock = threading.Lock()
 
-bot = Bot(IRIS_URL)
+try:
+    bot = Bot(IRIS_URL)
+except ValueError as e:
+    raise SystemExit("IRIS_URL은 IP:PORT 형식이어야 합니다 (예: 127.0.0.1:3000).\n" + str(e))
 
 
 # ---- 안전 접근 헬퍼 ----
@@ -489,6 +492,8 @@ def on_message(chat: ChatContext):
 
         # 입퇴장 문구 파싱 (안내 메시지)
         jl = parse_join_leave(text)
+        is_cmd = text.startswith("!") or text.startswith("！")
+        slot = find_slot(text)
 
         if raw_uid in db.get("banned", {}) or uid in db.get("banned", {}):
             # 차단 사용자의 입퇴장은 무시하되 횟수는 집계
@@ -497,19 +502,19 @@ def on_message(chat: ChatContext):
                 save_db(db)
             return
 
-        # 스팸 방지
-        if spam_blocked(uid):
+        if jl:
+            handle_join_leave(chat, jl["names"], jl["kind"], room, uid)
+            save_db(db)
+            return
+
+        # 스팸 방지 (명령어·시공표 코드는 막지 않는다)
+        if not is_cmd and not slot and spam_blocked(uid):
             return
 
         # 생일·월간 TOP3, 캐시 정리
         prune_caches()
         try_birthday_announce(chat)
         check_monthly_top3()
-
-        if jl:
-            handle_join_leave(chat, jl["names"], jl["kind"], room, uid)
-            save_db(db)
-            return
 
         if looks_like_join_leave(text):
             record_unmatched_join_leave(text)
@@ -528,13 +533,10 @@ def on_message(chat: ChatContext):
             chat.reply("💾 메시지가 100개 쌓였어요. !백업 으로 데이터를 백업해 두세요.")
 
         # 가입 여부와 무관하게 시공표 코드 입력 처리
-        slot = find_slot(text)
         if slot:
             claim_slot(chat, uid, slot, admin)
             save_db(db)
             return
-
-        is_cmd = text.startswith("!") or text.startswith("！")
 
         # 출석 스트릭 갱신 (가입된 사용자)
         if uid in db.get("users", {}):
