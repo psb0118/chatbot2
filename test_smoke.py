@@ -57,8 +57,10 @@ class SmokeTests(unittest.TestCase):
         main.DB_PATH = path
         main.db = main.load_db()
         main.db_lock = __import__("threading").Lock()
+        self._timetable = list(main.TIMETABLE)
 
     def tearDown(self):
+        main.TIMETABLE = self._timetable
         try:
             os.remove(main.DB_PATH)
         except OSError:
@@ -99,28 +101,32 @@ class SmokeTests(unittest.TestCase):
         self.assertTrue(any("관리자만" in r for r in chat.replies))
 
     def test_daily_quiz_correct(self):
-        chat = FakeChat(uid="874728", text="2018-01-24")
-        dq = {"date": main.kst_day(), "q": "fromis_9 데뷔일은? (YYYY-MM-DD)", "a": "2018-01-24", "answered": []}
+        chat = FakeChat(uid="874728", text="유리구두")
+        dq = {"date": main.kst_day(), "songIndex": 0, "hintStage": 0}
         main.db["users"] = {"874728": {"name": "t", "exp": 0, "level": 1, "badges": [], "quizWrong": [], "streakDays": 0, "lastStreakDate": None}}
-        res = main.handle_daily_quiz_answer(chat, "2018-01-24", dq, "874728")
+        res = main.handle_daily_quiz_answer(chat, "유리구두", dq, "874728")
         self.assertTrue(res)
-        self.assertIn("874728", dq["answered"])
-        self.assertEqual(main.db["dailyQuizScores"]["874728"], 10)
-        self.assertEqual(main.db["users"]["874728"]["exp"], 0)
+        self.assertEqual(main.db["users"]["874728"]["dailyQuizDate"], main.kst_day())
+        self.assertEqual(main.db["dailyQuizScores"]["874728"]["count"], 1)
+        self.assertEqual(main.db["users"]["874728"]["exp"], 50)
 
     def test_daily_quiz_wrong(self):
         chat = FakeChat(uid="874728", text="wrong")
-        dq = {"date": main.kst_day(), "q": "fromis_9 데뷔일은? (YYYY-MM-DD)", "a": "2018-01-24", "answered": []}
+        dq = {"date": main.kst_day(), "songIndex": 0, "hintStage": 0}
         main.db["users"] = {"874728": {"name": "t", "exp": 0, "level": 1, "badges": [], "quizWrong": [], "streakDays": 0, "lastStreakDate": None}}
         res = main.handle_daily_quiz_answer(chat, "wrong", dq, "874728")
         self.assertTrue(res)
-        self.assertTrue(main.db["quizWrong"]["874728"])
+        self.assertTrue(main.get_wrong_notes("874728"))
+        # 두 번째 일반 채팅은 퀴즈가 가로채지 않는다
+        self.assertFalse(main.handle_daily_quiz_answer(chat, "잡담", dq, "874728"))
 
     def test_daily_quiz_already_answered(self):
-        dq = {"date": main.kst_day(), "q": "q", "a": "a", "answered": ["874728"]}
+        dq = {"date": main.kst_day(), "songIndex": 0, "hintStage": 0}
+        main.db["users"] = {"874728": {"name": "t", "exp": 0, "level": 1, "badges": [], "quizWrong": [], "streakDays": 0, "lastStreakDate": None, "dailyQuizDate": main.kst_day()}}
         chat = FakeChat(uid="874728")
-        res = main.handle_daily_quiz_answer(chat, "a", dq, "874728")
-        self.assertFalse(res)
+        res = main.handle_daily_quiz_answer(chat, "유리구두", dq, "874728")
+        self.assertTrue(res)
+        self.assertTrue(any("이미 완료" in r for r in chat.replies))
 
     def test_banned_user_ignored(self):
         uid = "777"
@@ -137,7 +143,8 @@ class SmokeTests(unittest.TestCase):
         chat = FakeChat(uid="874728")
         main.db["users"] = {"874728": {"name": "t", "exp": 0, "level": 1, "badges": [], "quizWrong": [], "streakDays": 0, "lastStreakDate": None}}
         main.handle_time_check(chat, "874728")
-        self.assertTrue(any("적중" in r for r in chat.replies))
+        self.assertTrue(any("현재 KST" in r for r in chat.replies))
+        self.assertEqual(main.db["users"]["874728"]["exp"], 0)
 
     def test_profile(self):
         chat = FakeChat(uid="874728")
@@ -156,25 +163,40 @@ class SmokeTests(unittest.TestCase):
 
     def test_join_leave_parse(self):
         chat = FakeChat(uid="10", room="r1")
-        ok = main.handle_join_leave(chat, "홍길동님이 들어왔습니다", "r1", "10")
-        self.assertTrue(ok)
+        jl = main.parse_join_leave("홍길동님이 들어왔습니다")
+        self.assertEqual(jl, {"names": ["홍길동"], "kind": "join"})
+        main.handle_join_leave(chat, jl["names"], jl["kind"], "r1", "10")
         self.assertEqual(main.db["joinLog"]["r1"]["홍길동"]["joins"], 1)
         self.assertTrue(any("들어왔습니다" in r for r in chat.replies))
-        ok = main.handle_join_leave(chat, "홍길동님이 채팅방을 나갔습니다", "r1", "10")
-        self.assertTrue(ok)
+        jl = main.parse_join_leave("홍길동님이 채팅방을 나갔습니다")
+        self.assertEqual(jl["kind"], "leave")
+        main.handle_join_leave(chat, jl["names"], jl["kind"], "r1", "10")
         self.assertEqual(main.db["joinLog"]["r1"]["홍길동"]["leaves"], 1)
+
+    def test_join_leave_multi_and_stats(self):
+        chat = FakeChat(uid="10", room="r1")
+        jl = main.parse_join_leave("홍길동, 김철수님이 초대되었습니다")
+        self.assertEqual(jl["names"], ["홍길동", "김철수"])
+        main.handle_join_leave(chat, jl["names"], jl["kind"], "r1", "10")
+        main.handle_join_leave_stats(chat, "방")
+        self.assertTrue(any("입장 / 퇴장 기록" in r for r in chat.replies))
 
     def test_join_leave_banned_silent(self):
         main.db["banned"] = {"10": True}
         chat = FakeChat(uid="10", room="r1")
-        main.handle_join_leave(chat, "홍길동님이 들어왔습니다", "r1", "10")
+        jl = main.parse_join_leave("홍길동님이 들어왔습니다")
+        main.handle_join_leave(chat, jl["names"], jl["kind"], "r1", "10")
         self.assertEqual(chat.replies, [])
         self.assertEqual(main.db["joinLog"]["r1"]["홍길동"]["joins"], 1)
 
     def test_unmatched_join_leave(self):
+        text = "홍길동님이 입장하셨습니다"
+        self.assertTrue(main.looks_like_join_leave(text))
+        main.record_unmatched_join_leave(text)
+        self.assertTrue(main.db["unmatchedJoinLeave"])
         chat = FakeChat(uid="10", room="r1")
-        main.handle_join_leave(chat, "들어왔습니다", "r1", "10")
-        self.assertTrue(main.db["unmatchedJoinLeave"]["r1"])
+        main.handle_unmatched_join_leave(chat)
+        self.assertTrue(any("집계되지 않은 후보" in r for r in chat.replies))
 
     def test_monthly_top3(self):
         prev = main.prev_month_key()
@@ -215,10 +237,117 @@ class SmokeTests(unittest.TestCase):
 
     def test_schema_keys(self):
         db = main._default_db()
-        for key in ("memberQuizScores", "chosungQuizScores", "unmatchedJoinLeave",
-                    "roomExp", "monthlyScores", "lastChatAt", "hintSteps",
-                    "lastMonthAnnounced", "adminAlerts"):
+        for key in ("links", "songQuizRooms", "songQuizScores",
+                    "memberQuizScores", "chosungQuizScores", "unmatchedJoinLeave",
+                    "roomExp", "settings", "timeBypassActive", "monthlyScores",
+                    "lastChatAt", "hintSteps", "lastMonthAnnounced", "adminAlerts"):
             self.assertIn(key, db)
+
+    def test_link_and_fav(self):
+        main.db["users"] = {"100001": {"name": "t", "exp": 0, "level": 1, "badges": [],
+                                        "quizWrong": [], "streakDays": 0, "lastStreakDate": None}}
+        chat = FakeChat(uid="u1")
+        main.handle_link(chat, "u1", ["100001"])
+        self.assertEqual(main.db["links"]["u1"], "100001")
+        main.handle_set_fav(chat, "100001", ["박지원"])
+        self.assertEqual(main.db["users"]["100001"]["fav"], "박지원")
+        main.handle_fav(chat, "100001")
+        self.assertTrue(any("박지원" in r for r in chat.replies))
+
+    def test_song_quiz_answer_and_hint(self):
+        main.db["users"] = {"1": {"name": "t", "exp": 0, "level": 1, "badges": [],
+                                   "quizWrong": [], "streakDays": 0, "lastStreakDate": None}}
+        chat = FakeChat(uid="1", room="r1")
+        main.handle_song_quiz(chat, "1", "song", "easy")
+        quiz = main.db["songQuizRooms"]["r1"]
+        main.handle_song_quiz_hint(chat)
+        self.assertTrue(any("추가 힌트 1" in r for r in chat.replies))
+        answer = main.get_song_title(main.SONGS[quiz["songIndex"]])
+        main.handle_song_quiz_answer(chat, answer, "1")
+        self.assertNotIn("r1", main.db["songQuizRooms"])
+        self.assertEqual(main.db["songQuizScores"]["1"]["correct"], 1)
+        self.assertEqual(main.db["users"]["1"]["exp"], 5)
+
+    def test_slot_claim(self):
+        now = main.kst_now()
+        main.db["users"] = {"1": {"name": "t", "exp": 0, "level": 1, "badges": [],
+                                   "quizWrong": [], "streakDays": 0, "lastStreakDate": None}}
+        chat = FakeChat(uid="1", room="r1")
+        main.claim_slot(chat, "1", ((now.hour + 1) % 24, now.minute, "X"))
+        self.assertTrue(any("현재" in r and "(KST)" in r for r in chat.replies))
+        chat.replies = []
+        slot = (now.hour, now.minute, "NOW")
+        main.claim_slot(chat, "1", slot)
+        self.assertEqual(main.db["users"]["1"]["exp"], 100)
+        self.assertTrue(any("적중" in r for r in chat.replies))
+        chat.replies = []
+        main.claim_slot(chat, "1", slot)
+        self.assertTrue(any("이미 받았어요" in r for r in chat.replies))
+
+    def test_cap_and_restore_and_admin_check(self):
+        main.db["users"] = {"1": {"name": "t", "exp": 0, "level": 1, "badges": [],
+                                   "quizWrong": [], "streakDays": 0, "lastStreakDate": None}}
+        main.record_activity("1")
+        main.handle_backup(FakeChat(uid="874728"))
+        main.db["users"]["1"]["exp"] = 999
+        main.handle_restore(FakeChat(uid="874728"))
+        self.assertEqual(main.db["users"]["1"]["exp"], 2)
+        main.handle_cap(FakeChat(uid="874728"), ["일일", "2"])
+        self.assertEqual(main.db["settings"]["expDailyCap"], 2)
+        chat = FakeChat(uid="874728")
+        main.handle_admin_check(chat, "874728")
+        self.assertTrue(any("관리자 여부: 예" in r for r in chat.replies))
+
+    def test_backup_does_not_nest_previous_backup(self):
+        chat = FakeChat(uid="874728")
+        main.handle_backup(chat)
+        first = main.db["backup"]
+        main.handle_backup(chat)
+        second = main.db["backup"]
+        parsed = main.json.loads(second)
+        self.assertNotIn("backup", parsed)
+        self.assertLess(len(second), len(first) + 500)
+
+    def test_admin_only_commands(self):
+        chat = FakeChat(uid="999")
+        main.handle_cap(chat, ["일일", "100"])
+        main.handle_restore(chat)
+        main.handle_unmatched_join_leave_clear(chat)
+        replies = "\n".join(chat.replies)
+        self.assertEqual(replies.count("관리자만"), 3)
+
+    def test_daily_quiz_hint_and_giveup(self):
+        main.db["dailyQuizRooms"] = {"r1": {"date": main.kst_day(), "songIndex": 0, "hintStage": 0}}
+        chat = FakeChat(uid="1", room="r1")
+        main.handle_song_quiz_hint(chat)
+        self.assertTrue(any("추가 힌트 1" in r for r in chat.replies))
+        main.handle_song_quiz_give_up(chat)
+        self.assertNotIn("r1", main.db["dailyQuizRooms"])
+        self.assertTrue(any("퀴즈 종료" in r for r in chat.replies))
+
+    def test_join_leave_dedupe(self):
+        chat = FakeChat(uid="10", room="r1")
+        jl = main.parse_join_leave("홍길동님이 들어왔습니다")
+        main.handle_join_leave(chat, jl["names"], jl["kind"], "r1", "10")
+        main.handle_join_leave(chat, jl["names"], jl["kind"], "r1", "10")
+        self.assertEqual(main.db["joinLog"]["r1"]["홍길동"]["joins"], 1)
+
+    def test_streak_syncs_user(self):
+        main.db["users"] = {"1": {"name": "t", "exp": 0, "level": 1, "badges": [],
+                                   "quizWrong": [], "streakDays": 0, "lastStreakDate": None}}
+        main.update_streak("1")
+        self.assertEqual(main.db["users"]["1"]["streakDays"], 1)
+        chat = FakeChat(uid="1")
+        main.handle_info(chat, "1")
+        self.assertTrue(any("연속 출석 1일" in r for r in chat.replies))
+
+    def test_quiz_wrong_note_shared(self):
+        main.db["users"] = {"1": {"name": "t", "exp": 0, "level": 1, "badges": [],
+                                   "quizWrong": [], "streakDays": 0, "lastStreakDate": None}}
+        main.add_wrong_note("1", {"q": "q1", "correct": "a1", "yours": "x"})
+        main.add_wrong_note("1", {"q": "q2", "correct": "a2", "yours": "y"})
+        self.assertEqual(len(main.get_wrong_notes("1")), 2)
+        self.assertNotIn("1", main.db.get("quizWrong", {}))
 
     def test_signup_three_lines(self):
         chat = FakeChat(uid="77", name="neo")

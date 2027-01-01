@@ -27,11 +27,13 @@ sys.path.insert(0, ".")
 import main
 
 required_keys = [
-    "joinLog", "memberQuizScores", "chosungQuizScores", "unmatchedJoinLeave",
-    "roomExp", "birthdayAnnouncedDate", "wrongQuizRooms", "timetableReminded",
-    "backup", "messageCount", "dailyQuizRooms", "dailyQuizScores",
-    "monthlyScores", "lastChatAt", "hintSteps", "lastMonthAnnounced",
-    "adminAlerts", "banned",
+    "users", "links", "joinLog", "songQuizRooms", "songQuizScores",
+    "memberQuizScores", "chosungQuizScores", "unmatchedJoinLeave",
+    "roomExp", "settings", "timeBypassActive", "birthdayAnnouncedDate",
+    "wrongQuizRooms", "timetableReminded", "backup", "backupAt",
+    "messageCount", "dailyQuizRooms", "dailyQuizScores", "monthlyScores",
+    "lastChatAt", "hintSteps", "lastMonthAnnounced", "adminAlerts", "banned",
+    "joinLeaveDedupe",
 ]
 default_db = main._default_db()
 missing = [k for k in required_keys if k not in default_db]
