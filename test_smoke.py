@@ -153,6 +153,71 @@ class SmokeTests(unittest.TestCase):
         main.handle_history(chat)
         self.assertTrue(len(chat.replies) == 1)
 
+    def test_join_leave_parse(self):
+        chat = FakeChat(uid="10", room="r1")
+        ok = main.handle_join_leave(chat, "홍길동님이 들어왔습니다", "r1", "10")
+        self.assertTrue(ok)
+        self.assertEqual(main.db["joinLog"]["r1"]["홍길동"]["joins"], 1)
+        self.assertTrue(any("들어왔습니다" in r for r in chat.replies))
+        ok = main.handle_join_leave(chat, "홍길동님이 채팅방을 나갔습니다", "r1", "10")
+        self.assertTrue(ok)
+        self.assertEqual(main.db["joinLog"]["r1"]["홍길동"]["leaves"], 1)
+
+    def test_join_leave_banned_silent(self):
+        main.db["banned"] = {"10": True}
+        chat = FakeChat(uid="10", room="r1")
+        main.handle_join_leave(chat, "홍길동님이 들어왔습니다", "r1", "10")
+        self.assertEqual(chat.replies, [])
+        self.assertEqual(main.db["joinLog"]["r1"]["홍길동"]["joins"], 1)
+
+    def test_unmatched_join_leave(self):
+        chat = FakeChat(uid="10", room="r1")
+        main.handle_join_leave(chat, "들어왔습니다", "r1", "10")
+        self.assertTrue(main.db["unmatchedJoinLeave"]["r1"])
+
+    def test_monthly_top3(self):
+        prev = main.prev_month_key()
+        cur = main.kst_now().strftime("%Y-%m")
+        main.db["users"] = {
+            "1": {"exp": 9999, "badges": []},
+            "2": {"exp": 10, "badges": []},
+            "3": {"exp": 20, "badges": []},
+            "4": {"exp": 30, "badges": []},
+        }
+        # 지난달 점수: 누적 EXP 순위와 반대로 둔다
+        main.db["monthlyScores"] = {
+            prev: {"2": 50, "3": 300, "4": 100},
+            cur: {"1": 9999},
+        }
+        ids = main.check_monthly_top3()
+        self.assertEqual(ids, ["3", "4", "2"])
+        self.assertIn("월간TOP3", main.db["users"]["3"]["badges"])
+        self.assertIn("월간TOP3", main.db["users"]["4"]["badges"])
+        self.assertNotIn("월간TOP3", main.db["users"]["1"]["badges"])
+        self.assertEqual(main.check_monthly_top3(), [])
+
+    def test_monthly_score_recorded(self):
+        main.db["users"] = {
+            "1": {"name": "t", "exp": 0, "level": 1, "badges": [],
+                  "quizWrong": [], "streakDays": 0, "lastStreakDate": None}
+        }
+        main.record_activity("1")
+        month = main.kst_now().strftime("%Y-%m")
+        self.assertEqual(main.db["monthlyScores"][month]["1"], 2)
+
+    def test_auto_backup_once(self):
+        main.db["messageCount"] = 3
+        main.auto_backup_once()
+        self.assertIsInstance(main.db["backup"], str)
+        loaded = main.json.loads(main.db["backup"])
+        self.assertEqual(loaded["messageCount"], 3)
+
+    def test_schema_keys(self):
+        db = main._default_db()
+        for key in ("memberQuizScores", "chosungQuizScores", "unmatchedJoinLeave",
+                    "roomExp", "monthlyScores", "lastMonthAnnounced", "adminAlerts"):
+            self.assertIn(key, db)
+
 
 if __name__ == "__main__":
     unittest.main()

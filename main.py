@@ -10,6 +10,7 @@ import json
 import threading
 import random
 import math
+import re
 import time
 from datetime import datetime, timezone, timedelta
 
@@ -23,6 +24,18 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "data.json")
 
 ADMIN_USER_IDS = ["874728"]
+
+# ---- 입퇴장 문구 (MessengerBot R과 동일) ----
+JOIN_LEAVE_VERBS = [
+    "채팅방을 나갔습니다", "방을 나갔습니다", "초대되었습니다",
+    "강퇴되었습니다", "추방되었습니다", "참여했습니다",
+    "입장했습니다", "퇴장했습니다", "들어왔습니다", "나갔습니다",
+]
+JOIN_VERBS = {"초대되었습니다", "참여했습니다", "입장했습니다", "들어왔습니다"}
+
+# ---- 월간 TOP3 / 자동 백업 ----
+MONTHLY_BADGE = "월간TOP3"
+AUTO_BACKUP_INTERVAL_SEC = 3600
 
 # ---- 퀴즈 은행 ----
 QUIZ_QUESTIONS = [
@@ -93,17 +106,15 @@ def kst_day():
 
 
 # ---- DB ----
-def load_db():
-    if os.path.exists(DB_PATH):
-        try:
-            with open(DB_PATH, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
+def _default_db():
     return {
         "users": {},
         "banned": {},
         "joinLog": {},
+        "memberQuizScores": {},
+        "chosungQuizScores": {},
+        "unmatchedJoinLeave": {},
+        "roomExp": {},
         "messageCount": 0,
         "dailyQuizRooms": {},
         "dailyQuizScores": {},
@@ -115,8 +126,26 @@ def load_db():
         "lastStreakDate": {},
         "msgWindowStart": {},
         "msgWindowCount": {},
+        "monthlyScores": {},
+        "lastMonthAnnounced": None,
+        "adminAlerts": {},
         "backup": None,
     }
+
+
+def load_db():
+    default = _default_db()
+    if os.path.exists(DB_PATH):
+        try:
+            with open(DB_PATH, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                for k, v in default.items():
+                    loaded.setdefault(k, v)
+                return loaded
+        except Exception:
+            pass
+    return default
 
 
 def save_db(db):
@@ -184,6 +213,8 @@ def ensure_user(uid, name):
     db["users"][uid].setdefault("quizWrong", [])
     db["users"][uid].setdefault("streakDays", 0)
     db["users"][uid].setdefault("lastStreakDate", None)
+    db["users"][uid].setdefault("msgWindowStart", None)
+    db["users"][uid].setdefault("msgWindowCount", 0)
 
 
 # ---- 스팸 방지 (롤링 윈도우) ----
@@ -231,12 +262,26 @@ def on_message(chat: ChatContext):
             return
 
         uid = safe_uid(chat)
+        room = safe_room_id(chat)
         if uid in db.get("banned", {}):
+            # 차단 사용자의 입퇴장은 무시하되 횟수는 집계
+            if handle_join_leave(chat, text, room, uid):
+                save_db(db)
             return
 
         # 스팸 방지
         if spam_blocked(uid):
             return
+
+        is_cmd = text.startswith("!") or text.startswith("！")
+
+        # 입퇴장 문구 파싱 (안내 메시지)
+        if not is_cmd and handle_join_leave(chat, text, room, uid):
+            save_db(db)
+            return
+
+        # 월간 TOP3 뱃지 (월 1회)
+        check_monthly_top3()
 
         # 출석 스트릭 갱신 (가입된 사용자)
         if uid in db.get("users", {}):
@@ -245,10 +290,9 @@ def on_message(chat: ChatContext):
         # 생일 자동 축하 (하루 1회)
         try_birthday_announce(chat)
 
-        if text.startswith("!") or text.startswith("！"):
+        if is_cmd:
             handle_command(chat, text, uid)
         else:
-            room = safe_room_id(chat)
             dq = db.setdefault("dailyQuizRooms", {}).get(room)
             if dq and dq.get("date") == kst_day():
                 if handle_daily_quiz_answer(chat, text, dq, uid):
@@ -256,7 +300,7 @@ def on_message(chat: ChatContext):
                     return
             wq = db.setdefault("wrongQuizRooms", {}).get(room)
             if wq:
-                if handle_wrong_quiz_answer(chat, text, wq, room):
+                if handle_wrong_quiz_answer(chat, text, wq, room, uid):
                     save_db(db)
                     return
             record_activity(uid)
@@ -267,11 +311,20 @@ def on_message(chat: ChatContext):
         save_db(db)
 
 
+def add_monthly_score(uid, amount):
+    if not uid:
+        return
+    month = kst_now().strftime("%Y-%m")
+    scores = db.setdefault("monthlyScores", {}).setdefault(month, {})
+    scores[uid] = scores.get(uid, 0) + amount
+
+
 def record_activity(uid):
     if uid not in db.get("users", {}):
         return
     db["users"][uid]["exp"] = db["users"][uid].get("exp", 0) + 2
     db["users"][uid]["level"] = level_of(db["users"][uid]["exp"])
+    add_monthly_score(uid, 2)
 
 
 # ---- 명령어 ----
@@ -376,20 +429,20 @@ def handle_quiz(chat, uid):
     chat.reply("힌트1: 글자 수 " + str(len(a)))
 
 
-def _start_quiz(chat, bank, label):
+def _start_quiz(chat, bank, label, qtype=None):
     q, a = random.choice(bank)
     room = safe_room_id(chat)
-    db.setdefault("wrongQuizRooms", {})[room] = {"q": q, "a": a}
+    db.setdefault("wrongQuizRooms", {})[room] = {"q": q, "a": a, "type": qtype}
     save_db(db)
     chat.reply("[ %s ] %s" % (label, q))
 
 
 def handle_song_quiz(chat):
-    _start_quiz(chat, SONG_QUIZ, "노래퀴즈")
+    _start_quiz(chat, SONG_QUIZ, "노래퀴즈", "song")
 
 
 def handle_chosung_quiz(chat):
-    _start_quiz(chat, CHOSUNG_QUIZ, "초성퀴즈")
+    _start_quiz(chat, CHOSUNG_QUIZ, "초성퀴즈", "chosung")
 
 
 # ---- 일일퀴즈 ----
@@ -416,6 +469,7 @@ def handle_daily_quiz_answer(chat, text, dq, uid):
         if uid in db.get("users", {}):
             db["users"][uid]["exp"] = db["users"][uid].get("exp", 0) + 10
             db["users"][uid]["level"] = level_of(db["users"][uid]["exp"])
+            add_monthly_score(uid, 10)
         chat.reply("정답! +10점")
         return True
     # 오답 노트 저장 + 힌트
@@ -445,13 +499,21 @@ def handle_wrong_quiz(chat, uid):
         return
     entry = random.choice(notes)
     room = safe_room_id(chat)
-    db.setdefault("wrongQuizRooms", {})[room] = {"q": entry["q"], "a": entry["a"]}
+    db.setdefault("wrongQuizRooms", {})[room] = {"q": entry["q"], "a": entry["a"], "type": "wrong"}
     save_db(db)
     chat.reply("[ 오답퀴즈 ] " + entry["q"])
 
 
-def handle_wrong_quiz_answer(chat, text, wq, room):
+def handle_wrong_quiz_answer(chat, text, wq, room, uid=None):
     if text.strip() == str(wq.get("a", "")).strip():
+        if uid:
+            qtype = wq.get("type")
+            if qtype == "song":
+                scores = db.setdefault("memberQuizScores", {})
+                scores[uid] = scores.get(uid, 0) + 10
+            elif qtype == "chosung":
+                scores = db.setdefault("chosungQuizScores", {})
+                scores[uid] = scores.get(uid, 0) + 10
         chat.reply("정답!")
         if room in db.get("wrongQuizRooms", {}):
             del db["wrongQuizRooms"][room]
@@ -486,6 +548,7 @@ def handle_time_check(chat, uid):
             if uid in db.get("users", {}):
                 db["users"][uid]["exp"] = db["users"][uid].get("exp", 0) + 100
                 db["users"][uid]["level"] = level_of(db["users"][uid]["exp"])
+                add_monthly_score(uid, 100)
             chat.reply("시공표 적중! (%s) +100 EXP" % matched)
         else:
             chat.reply("이미 오늘 적중 처리되었습니다.")
@@ -652,6 +715,97 @@ def handle_banlist(chat):
     chat.reply("🚫 차단 목록 (" + str(len(ids)) + "명)\n· " + "\n· ".join(ids))
 
 
+# ---- 입퇴장 문구 파싱 ----
+def parse_join_leave_name(text, verb):
+    prefix = text.split(verb, 1)[0].strip()
+    name = re.sub(r"\s*님(?:이|께서|은|는|도)?\s*$", "", prefix).strip(" ,:[]")
+    return name.strip()
+
+
+def handle_join_leave(chat, text, room, uid):
+    verb = None
+    for v in JOIN_LEAVE_VERBS:
+        if v in text:
+            verb = v
+            break
+    if not verb:
+        return False
+    silent = uid in db.get("banned", {})
+    name = parse_join_leave_name(text, verb)
+    if not name:
+        db.setdefault("unmatchedJoinLeave", {}).setdefault(room, []).append(text)
+        return True
+    is_join = verb in JOIN_VERBS
+    log = db.setdefault("joinLog", {}).setdefault(room, {}).setdefault(
+        name, {"joins": 0, "leaves": 0}
+    )
+    if is_join:
+        log["joins"] += 1
+    else:
+        log["leaves"] += 1
+    if not silent:
+        if is_join:
+            chat.reply("👋 " + name + "님이 들어왔습니다")
+            if uid and uid not in db.get("users", {}):
+                chat.reply("[ 안내 ] !가입 으로 가입해 보세요.")
+        else:
+            chat.reply("👋 " + name + "님이 나갔습니다")
+    return True
+
+
+# ---- 월간 TOP3 뱃지 (지난달 점수, ID 매칭) ----
+def prev_month_key():
+    first = kst_now().replace(day=1)
+    return (first - timedelta(days=1)).strftime("%Y-%m")
+
+
+def check_monthly_top3():
+    month_key = kst_now().strftime("%Y-%m")
+    if db.get("lastMonthAnnounced") == month_key:
+        return []
+    users = db.get("users", {})
+    if not users:
+        return []
+    scores = db.get("monthlyScores", {}).get(prev_month_key(), {})
+    if not scores:
+        db["lastMonthAnnounced"] = month_key
+        return []
+    ranked = sorted(
+        ((uid, sc) for uid, sc in scores.items() if uid in users),
+        key=lambda kv: (-kv[1], kv[0]),
+    )[:3]
+    ids = [uid for uid, _ in ranked]
+    for uid in ids:
+        badges = users[uid].setdefault("badges", [])
+        if MONTHLY_BADGE not in badges:
+            badges.append(MONTHLY_BADGE)
+    db["lastMonthAnnounced"] = month_key
+    db.setdefault("adminAlerts", {})[month_key] = ids
+    return ids
+
+
+# ---- 자동 백업 ----
+def auto_backup_once():
+    with db_lock:
+        db["backup"] = json.dumps(db, ensure_ascii=False)
+        save_db(db)
+    return True
+
+
+def start_auto_backup(interval=AUTO_BACKUP_INTERVAL_SEC):
+    def loop():
+        while True:
+            time.sleep(interval)
+            try:
+                auto_backup_once()
+            except Exception as e:
+                print("자동 백업 실패:", e)
+
+    t = threading.Thread(target=loop, daemon=True)
+    t.start()
+    return t
+
+
 # ---- 입퇴장 ----
 @bot.on_event("new_member")
 def on_new_member(chat: ChatContext):
@@ -690,4 +844,5 @@ def on_del_member(chat: ChatContext):
 
 if __name__ == "__main__":
     print("Iris 팬봇 시작:", IRIS_URL)
+    start_auto_backup()
     bot.run()
