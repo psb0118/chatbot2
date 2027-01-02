@@ -349,6 +349,38 @@ class SmokeTests(unittest.TestCase):
         self.assertEqual(len(main.get_wrong_notes("1")), 2)
         self.assertNotIn("1", main.db.get("quizWrong", {}))
 
+    def _run_kick_with_response(self, resp):
+        fake = types.ModuleType("requests")
+        fake.post = lambda *a, **k: resp
+        old = sys.modules.get("requests")
+        sys.modules["requests"] = fake
+        try:
+            chat = FakeChat(uid="874728", api=types.SimpleNamespace(iris_endpoint="http://127.0.0.1:3000"))
+            main.handle_kick(chat, "123")
+            return chat.replies
+        finally:
+            if old is None:
+                sys.modules.pop("requests", None)
+            else:
+                sys.modules["requests"] = old
+
+    def test_kick_404_explains_soft_ban(self):
+        resp = types.SimpleNamespace(status_code=404, text="<html>Not Found</html>", json=lambda: (_ for _ in ()).throw(ValueError()))
+        replies = self._run_kick_with_response(resp)
+        self.assertTrue(any("강퇴 API를 제공하지 않아요" in r for r in replies))
+        self.assertFalse(any("<html>" in r for r in replies))
+        self.assertIn("123", main.db["banned"])
+
+    def test_kick_error_response_message(self):
+        resp = types.SimpleNamespace(status_code=500, text="", json=lambda: {"success": False, "message": "boom"})
+        replies = self._run_kick_with_response(resp)
+        self.assertTrue(any("HTTP 500" in r and "사유: boom" in r for r in replies))
+
+    def test_kick_success_response(self):
+        resp = types.SimpleNamespace(status_code=200, text="", json=lambda: {"success": True, "message": "Enqueued"})
+        replies = self._run_kick_with_response(resp)
+        self.assertTrue(any("강퇴 요청을 보냈습니다" in r for r in replies))
+
     def test_commands_not_spam_blocked(self):
         main.db["users"] = {"1": {"name": "t", "exp": 0, "level": 1, "badges": [],
                                    "quizWrong": [], "streakDays": 0, "lastStreakDate": None}}

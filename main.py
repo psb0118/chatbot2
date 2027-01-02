@@ -2125,24 +2125,47 @@ def handle_kick(chat, target):
     save_db(db)
     chat.reply("🚫 " + target + " 님을 차단했어요.")
 
-    # 실제 강퇴 시도
+    # 실제 강퇴 시도 (공식 Iris 서버는 강퇴 API를 제공하지 않는다)
+    no_kick_msg = "이 Iris 서버는 강퇴 API를 제공하지 않아요.\n소프트 밴(메시지 무시)만 적용되었습니다."
     try:
         import requests
 
         endpoint = getattr(chat.api, "_endpoint", None) or getattr(chat.api, "iris_endpoint", None)
         if not endpoint:
-            raise RuntimeError("endpoint 정보 없음")
+            chat.reply("강퇴 요청을 보내지 못했어요.\n소프트 밴(메시지 무시)은 적용되었습니다.")
+            return
         url = str(endpoint).rstrip("/") + "/room/%s/kick" % safe_room_id(chat)
-        r = requests.post(url, json={"user_id": int(target)}, timeout=5)
-        if r.status_code < 300:
-            chat.reply("강퇴 요청을 보냈습니다.")
+        try:
+            r = requests.post(url, json={"user_id": int(target)}, timeout=5)
+        except Exception:
+            chat.reply("강퇴 요청을 보내지 못했어요.\n소프트 밴(메시지 무시)은 적용되었습니다.")
+            return
+        status = getattr(r, "status_code", 0) or 0
+        body = None
+        try:
+            body = r.json()
+        except Exception:
+            body = None
+        reason = ""
+        if isinstance(body, dict):
+            reason = str(body.get("message") or body.get("error") or "")
+        if 200 <= status < 300:
+            if isinstance(body, dict) and body.get("success") is False:
+                msg = "강퇴 요청이 거부되었어요.\n소프트 밴(메시지 무시)은 적용되었습니다."
+                if reason:
+                    msg += "\n사유: " + reason[:100]
+                chat.reply(msg)
+            else:
+                chat.reply("강퇴 요청을 보냈습니다.")
+        elif status in (404, 405, 501):
+            chat.reply(no_kick_msg)
         else:
-            chat.reply("강퇴 API 응답: " + str(r.status_code) + " " + r.text[:200])
-    except Exception as e:
-        chat.reply(
-            "이 Iris 서버에서는 실제 강퇴 API를 지원하지 않을 수 있어요.\n"
-            "소프트 밴(메시지 무시)만 적용되었습니다.\n오류: " + str(e)
-        )
+            msg = "강퇴 요청이 거부되었어요 (HTTP %d).\n소프트 밴(메시지 무시)은 적용되었습니다." % status
+            if reason:
+                msg += "\n사유: " + reason[:100]
+            chat.reply(msg)
+    except Exception:
+        chat.reply("강퇴 요청을 보내지 못했어요.\n소프트 밴(메시지 무시)은 적용되었습니다.")
 
 
 def handle_unban(chat, target):
